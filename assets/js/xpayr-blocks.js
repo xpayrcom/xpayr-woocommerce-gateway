@@ -25,7 +25,7 @@
 
     var title = decodeEntities(xpayrData.title || 'Pay with Crypto (XPayr)');
     var description = decodeEntities(xpayrData.description || 'Secure on-chain crypto checkout via XPayr.');
-    var iconUrl = xpayrData.icon || 'https://xpayr.com/images/xpayr.png';
+    var iconUrl = xpayrData.icon || '';
 
     /**
      * XPayr payment method label component.
@@ -42,11 +42,11 @@
             PaymentMethodLabel,
             {
                 text: title,
-                icon: createElement('img', {
+                icon: iconUrl ? createElement('img', {
                     src: iconUrl,
                     alt: 'XPayr',
                     style: { height: '24px', marginLeft: '8px', verticalAlign: 'middle' },
-                }),
+                }) : null,
             }
         );
     }

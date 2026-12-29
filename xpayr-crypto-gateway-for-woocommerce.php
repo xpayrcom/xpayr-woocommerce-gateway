@@ -1,9 +1,9 @@
 <?php
 /**
  * Plugin Name: XPayr Crypto Gateway for WooCommerce
- * Plugin URI: https://xpayr.com/plugins
+ * Plugin URI: https://xpayr.com/plugins/woocommerce
  * Description: Accept crypto payments via XPayr payment sessions.
- * Version: 0.2.6
+ * Version: 0.2.7
  * Author: XPayr
  * Author URI: https://xpayr.com
  * Text Domain: xpayr-crypto-gateway-for-woocommerce
@@ -29,7 +29,7 @@ if (!defined('XPAYRCGFW_PLUGIN_FILE')) {
     define('XPAYRCGFW_PLUGIN_FILE', __FILE__);
 }
 if (!defined('XPAYRCGFW_VERSION')) {
-    define('XPAYRCGFW_VERSION', '0.2.6');
+    define('XPAYRCGFW_VERSION', '0.2.7');
 }
 
 /**
@@ -111,6 +111,8 @@ add_action('plugins_loaded', function () {
         return;
     }
 
+    require_once plugin_dir_path(XPAYRCGFW_PLUGIN_FILE) . 'includes/class-xpayrcgfw-webhook-guard.php';
+
     class XPAYRCGFW_Gateway_XPayr extends WC_Payment_Gateway
     {
         private WC_Logger $logger;
@@ -143,7 +145,16 @@ add_action('plugins_loaded', function () {
 
             add_action('woocommerce_update_options_payment_gateways_' . $this->id, [$this, 'process_admin_options']);
             add_action('woocommerce_thankyou_' . $this->id, [$this, 'on_thankyou_page']);
-            add_action('woocommerce_api_xpayrcgfw_gateway_xpayr', [$this, 'handle_webhook']);
+            add_action('rest_api_init', [$this, 'register_rest_routes']);
+        }
+
+        public function register_rest_routes(): void
+        {
+            register_rest_route('xpayr/v1', '/webhook', [
+                'methods' => 'POST',
+                'callback' => [$this, 'handle_webhook'],
+                'permission_callback' => '__return_true',
+            ]);
         }
 
         public function init_form_fields(): void
@@ -289,7 +300,7 @@ add_action('plugins_loaded', function () {
                 'description' => sprintf(__('Order %1$s from %2$s', 'xpayr-crypto-gateway-for-woocommerce'), $order->get_order_number(), get_bloginfo('name')),
                 'success_url' => $this->get_return_url($order),
                 'cancel_url' => $order->get_cancel_order_url_raw(),
-                'ipn_callback_url' => add_query_arg('wc-api', 'XPAYRCGFW_Gateway_XPayr', home_url('/')),
+                'ipn_callback_url' => $this->get_webhook_callback_url(),
                 'metadata' => [
                     'source' => 'woocommerce',
                     'order_id' => $this->invoice_prefix . $order->get_order_number(),
@@ -373,28 +384,22 @@ add_action('plugins_loaded', function () {
             $this->sync_order_status_from_api($order, $sessionId);
         }
 
-        public function handle_webhook(): void
+        public function handle_webhook(WP_REST_Request $request): WP_REST_Response
         {
-            $raw = file_get_contents('php://input');
-            $payload = json_decode((string) $raw, true);
+            $raw = (string) $request->get_body();
+            $payload = $this->parse_webhook_payload($request, $raw);
 
             if (!is_array($payload)) {
-                status_header(400);
-                echo 'invalid payload';
-                exit;
+                return new WP_REST_Response(['message' => 'invalid payload'], 400);
             }
 
             if ($this->webhook_secret === '') {
             // Fail closed: never accept an unsigned webhook.
             $this->log('Webhook rejected: no webhook secret configured', 'error');
-            status_header(503);
-                echo 'webhook secret not configured';
-                exit;
+            return new WP_REST_Response(['message' => 'webhook secret not configured'], 503);
         }
         {
-                $headerSig = isset($_SERVER['HTTP_X_XPAYR_SIGNATURE'])
-                    ? isset($_SERVER['HTTP_X_XPAYR_SIGNATURE']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_X_XPAYR_SIGNATURE'])) : ''
-                    : '';
+                $headerSig = sanitize_text_field((string) $request->get_header('x-xpayr-signature'));
                 $headerSig = trim((string) $headerSig);
                 $prefix = 'sha256=';
                 if (substr($headerSig, 0, strlen($prefix)) === $prefix) {
@@ -404,60 +409,161 @@ add_action('plugins_loaded', function () {
                 $expected = hash_hmac('sha256', (string) $raw, $this->webhook_secret);
                 if ($headerSig === '' || !hash_equals($expected, $headerSig)) {
                     $this->log('Webhook signature mismatch', 'warning');
-                    status_header(401);
-                    echo 'invalid signature';
-                    exit;
+                    return new WP_REST_Response(['message' => 'invalid signature'], 401);
                 }
             }
 
             $eventType = (string) ($payload['type'] ?? '');
-            $sessionId = (string) ($payload['data']['session_id'] ?? '');
+            $sessionId = (string) ($payload['session_id'] ?? '');
             $order = null;
 
             if ($sessionId !== '') {
                 $order = $this->find_order_by_session_id($sessionId);
             }
             if (!$order instanceof WC_Order) {
-                $order = $this->find_order_by_payload_metadata($payload);
+                $metadata = $payload['metadata'] ?? [];
+                $order = $this->find_order_by_payload_metadata(is_array($metadata) ? $metadata : []);
             }
             if (!$order instanceof WC_Order) {
-                status_header(404);
-                echo 'order not found';
-                exit;
+                return new WP_REST_Response(['message' => 'order not found'], 404);
             }
 
-            switch ($eventType) {
-                case 'payment.completed':
-                    // Never trust the payload for money: confirm the order's OWN session against the XPayr API.
-                    $ownSession = (string) $order->get_meta('_xpayr_session_id');
-                    if ($ownSession === '' || ($sessionId !== '' && !hash_equals($ownSession, $sessionId))) {
-                        $this->log('Webhook session does not match order ' . $order->get_id(), 'warning');
-                        status_header(409);
-                            echo 'session mismatch';
-                            exit;
-                    }
-                    $this->sync_order_status_from_api($order, $ownSession);
-                    break;
-                case 'payment.failed':
-                    $order->update_status('failed', __('Payment failed on XPayr checkout.', 'xpayr-crypto-gateway-for-woocommerce'));
-                    break;
-                case 'payment.expired':
-                    $order->update_status('cancelled', __('Payment session expired on XPayr checkout.', 'xpayr-crypto-gateway-for-woocommerce'));
-                    break;
-                case 'payment.pending':
-                case 'payment.processing':
-                    /* translators: %s: Event type */
-                    $order->add_order_note(sprintf(__('XPayr update: %s', 'xpayr-crypto-gateway-for-woocommerce'), $eventType));
-                    break;
-                default:
-                    /* translators: %s: Event type */
-                    $order->add_order_note(sprintf(__('XPayr webhook received: %s', 'xpayr-crypto-gateway-for-woocommerce'), $eventType));
-                    break;
+            if (!in_array($eventType, ['payment.completed', 'payment.failed', 'payment.expired'], true)) {
+                return new WP_REST_Response(['message' => 'ignored'], 200);
             }
 
-            status_header(200);
-            echo 'ok';
-            exit;
+            // A valid signature is not enough: ask the XPayr API about this session and make sure it
+            // belongs to this order, is live, and covers the order total.
+            $ownSession = (string) $order->get_meta('_xpayr_session_id');
+            if ($ownSession === '' || $sessionId === '') {
+                $this->log('Webhook without a session for order ' . $order->get_id(), 'warning');
+                return new WP_REST_Response(['message' => 'session mismatch'], 409);
+            }
+
+            $api = $this->fetch_session_from_api($sessionId);
+            if (empty($api['ok'])) {
+                $this->log('Webhook not applied: XPayr API could not confirm session ' . $sessionId, 'warning');
+                return new WP_REST_Response(['message' => 'api unavailable'], 503);
+            }
+
+            $verdict = XPAYRCGFW_Webhook_Guard::evaluate(
+                [
+                    'type' => $eventType,
+                    'session_id' => $sessionId,
+                    'livemode' => $payload['livemode'] ?? null,
+                    'metadata' => [],
+                    'tx_hash' => '',
+                ],
+                $api,
+                [
+                    'order_ref' => (string) $order->get_id(),
+                    'ref_keys' => ['woocommerce_order_id'],
+                    'order_total' => (float) $order->get_total(),
+                    'currency' => (string) $this->currency,
+                    'secret_key' => (string) $this->secret_key,
+                    'stored_session' => $ownSession,
+                    'require_paid' => $eventType === 'payment.completed',
+                ]
+            );
+            if (empty($verdict['ok'])) {
+                $this->log('Webhook rejected for order ' . $order->get_id() . ': ' . $verdict['reason'], 'warning');
+                /* translators: %s: Reason code */
+                $order->add_order_note(sprintf(__('XPayr webhook rejected: %s', 'xpayr-crypto-gateway-for-woocommerce'), $verdict['reason']));
+                return new WP_REST_Response(['message' => 'rejected', 'reason' => $verdict['reason']], 409);
+            }
+
+            if (!$order->has_status(['pending', 'on-hold', 'failed'])) {
+                // Paid, cancelled or refunded orders are never changed by a webhook.
+                return new WP_REST_Response(['message' => 'order is not awaiting payment'], 200);
+            }
+
+            if ($eventType === 'payment.completed') {
+                $this->mark_order_paid($order, __('Payment confirmed by the XPayr API.', 'xpayr-crypto-gateway-for-woocommerce'));
+            } elseif ($eventType === 'payment.failed') {
+                $order->update_status('failed', __('Payment failed on XPayr checkout.', 'xpayr-crypto-gateway-for-woocommerce'));
+            } else {
+                $order->update_status('cancelled', __('Payment session expired on XPayr checkout.', 'xpayr-crypto-gateway-for-woocommerce'));
+            }
+
+            return new WP_REST_Response(['message' => 'ok'], 200);
+        }
+
+        private function parse_webhook_payload(WP_REST_Request $request, string $raw): ?array
+        {
+            if ($raw === '') {
+                return null;
+            }
+
+            $payload = $request->get_json_params();
+            if (!is_array($payload)) {
+                $payload = json_decode($raw, true);
+                if (!is_array($payload) || json_last_error() !== JSON_ERROR_NONE) {
+                    return null;
+                }
+            }
+
+            $eventTypeRaw = $payload['type'] ?? '';
+            $eventType = is_scalar($eventTypeRaw) ? sanitize_text_field((string) $eventTypeRaw) : '';
+
+            $sessionIdRaw = $payload['data']['session_id'] ?? '';
+            $sessionId = is_scalar($sessionIdRaw) ? sanitize_text_field((string) $sessionIdRaw) : '';
+
+            $metadata = [];
+            if (!empty($payload['data']['metadata']) && is_array($payload['data']['metadata'])) {
+                $orderIdRaw = $payload['data']['metadata']['woocommerce_order_id'] ?? 0;
+                $orderRefRaw = $payload['data']['metadata']['order_id'] ?? '';
+                $metadata = [
+                    'woocommerce_order_id' => is_scalar($orderIdRaw) ? absint($orderIdRaw) : 0,
+                    'order_id' => is_scalar($orderRefRaw) ? sanitize_text_field((string) $orderRefRaw) : '',
+                ];
+            }
+
+            $livemode = array_key_exists('livemode', $payload) ? (bool) $payload['livemode'] : null;
+            if (!empty($payload['is_sandbox']) || (isset($payload['environment']) && is_scalar($payload['environment']) && strtolower((string) $payload['environment']) === 'sandbox')) {
+                $livemode = false;
+            }
+
+            return [
+                'type' => $eventType,
+                'session_id' => $sessionId,
+                'metadata' => $metadata,
+                'livemode' => $livemode,
+            ];
+        }
+
+        /**
+         * Reads one payment session from the XPayr API with the store's secret key.
+         *
+         * @return array{ok: bool, http: int, data: array}
+         */
+        private function fetch_session_from_api(string $sessionId): array
+        {
+            $out = ['ok' => false, 'http' => 0, 'data' => []];
+            if (!preg_match('/^[A-Za-z0-9_\-]{6,96}$/', $sessionId) || stripos((string) $this->api_base_url, 'https://') !== 0) {
+                return $out;
+            }
+
+            $response = wp_remote_get($this->api_base_url . '/payments/' . rawurlencode($sessionId), [
+                'timeout' => 20,
+                'redirection' => 0,
+                'headers' => [
+                    'Authorization' => 'Bearer ' . $this->secret_key,
+                    'Accept' => 'application/json',
+                ],
+            ]);
+            if (is_wp_error($response)) {
+                $this->log('API lookup WP_Error: ' . $response->get_error_message(), 'error');
+                return $out;
+            }
+
+            $out['http'] = (int) wp_remote_retrieve_response_code($response);
+            $data = json_decode((string) wp_remote_retrieve_body($response), true);
+            if ($out['http'] >= 200 && $out['http'] < 300 && is_array($data)) {
+                $out['ok'] = true;
+                $out['data'] = $data;
+            }
+
+            return $out;
         }
 
         private function sync_order_status_from_api(WC_Order $order, string $sessionId): void
@@ -485,6 +591,26 @@ add_action('plugins_loaded', function () {
 
             $status = strtolower((string) ($data['status'] ?? ''));
             if (in_array($status, ['completed', 'confirmed'], true)) {
+                $verdict = XPAYRCGFW_Webhook_Guard::evaluate(
+                    ['type' => 'payment.completed', 'session_id' => $sessionId, 'livemode' => null, 'metadata' => [], 'tx_hash' => ''],
+                    ['ok' => true, 'http' => $httpCode, 'data' => $data],
+                    [
+                        'order_ref' => (string) $order->get_id(),
+                        'ref_keys' => ['woocommerce_order_id'],
+                        'order_total' => (float) $order->get_total(),
+                        'currency' => (string) $this->currency,
+                        'secret_key' => (string) $this->secret_key,
+                        'stored_session' => (string) $order->get_meta('_xpayr_session_id'),
+                        'require_paid' => true,
+                    ]
+                );
+                if (empty($verdict['ok'])) {
+                    $this->log('API sync not applied for order ' . $order->get_id() . ': ' . $verdict['reason'], 'warning');
+                    return;
+                }
+                if (!$order->has_status(['pending', 'on-hold', 'failed'])) {
+                    return;
+                }
                 $this->mark_order_paid($order, __('Payment confirmed by XPayr API sync.', 'xpayr-crypto-gateway-for-woocommerce'));
             } elseif ($status === 'failed') {
                 if (!$order->has_status(['completed', 'processing'])) {
@@ -538,15 +664,10 @@ add_action('plugins_loaded', function () {
             return null;
         }
 
-        private function find_order_by_payload_metadata(array $payload): ?WC_Order
+        private function find_order_by_payload_metadata(array $meta): ?WC_Order
         {
-            $meta = $payload['data']['metadata'] ?? [];
-            if (!is_array($meta)) {
-                return null;
-            }
-
             if (!empty($meta['woocommerce_order_id'])) {
-                $order = wc_get_order((int) $meta['woocommerce_order_id']);
+                $order = wc_get_order(absint($meta['woocommerce_order_id']));
                 if ($order instanceof WC_Order) {
                     return $order;
                 }
@@ -749,7 +870,7 @@ add_action('plugins_loaded', function () {
 
         private function get_webhook_callback_url(): string
         {
-            return add_query_arg('wc-api', 'XPAYRCGFW_Gateway_XPayr', home_url('/'));
+            return rest_url('xpayr/v1/webhook');
         }
 
         private function log(string $message, string $level = 'info'): void
@@ -802,67 +923,3 @@ add_filter('plugin_action_links_' . plugin_basename(__FILE__), function (array $
     array_unshift($links, $configure);
     return $links;
 });
-
-/**
- * Add informational links to the plugin description row
- * (the meta row below the plugin name / description in the plugins list).
- * These links appear alongside "Version x.x.x | By XPayr".
- *
- * All URLs are derived from the configured api_base_url so they
- * automatically point to the correct environment:
- *   https://3web3.shop/api/v1  →  https://3web3.shop/...
- *   https://xpayr.com/api/v1   →  https://xpayr.com/...
- */
-add_filter('plugin_row_meta', function (array $meta, string $plugin_file): array {
-    if (plugin_basename(__FILE__) !== $plugin_file) {
-        return $meta;
-    }
-
-    // Remove the "Visit plugin site" link that WordPress auto-generates from
-    // the Plugin URI header field. We add our own "View details" link instead.
-    foreach ($meta as $key => $item) {
-        if (strpos((string) $item, 'Visit plugin site') !== false) {
-            unset($meta[$key]);
-        }
-    }
-
-    // Derive site base URL from the stored api_base_url setting.
-    // No hardcoded fallback — if the gateway is not configured, no links are shown.
-    $settings = (array) get_option('woocommerce_xpayrcgfw_gateway_settings', []);
-    $raw_api_url = trim((string) ($settings['api_base_url'] ?? ''));
-
-    if (empty($raw_api_url)) {
-        return array_values($meta);
-    }
-
-    $parsed = wp_parse_url(rtrim($raw_api_url, '/'));
-    $scheme = !empty($parsed['scheme']) ? $parsed['scheme'] : 'https';
-    $host = !empty($parsed['host']) ? $parsed['host'] : '';
-
-    if (empty($host)) {
-        return array_values($meta);
-    }
-
-    $site_base = $scheme . '://' . $host;
-
-    $extra = [
-        // Plugin landing page.
-        '<a href="' . esc_url($site_base . '/plugins/woocommerce') . '" target="_blank" rel="noopener">'
-        . esc_html__('View details', 'xpayr-crypto-gateway-for-woocommerce') . '</a>',
-
-        // General FAQ page.
-        '<a href="' . esc_url($site_base . '/faqs') . '" target="_blank" rel="noopener">'
-        . esc_html__('FAQ', 'xpayr-crypto-gateway-for-woocommerce') . '</a>',
-
-        // Full API reference documentation.
-        '<a href="' . esc_url($site_base . '/doc-api/') . '" target="_blank" rel="noopener">'
-        . esc_html__('API docs', 'xpayr-crypto-gateway-for-woocommerce') . '</a>',
-
-        // Merchant support portal.
-        '<a href="' . esc_url($site_base . '/merchant/support') . '" target="_blank" rel="noopener">'
-        . esc_html__('Support', 'xpayr-crypto-gateway-for-woocommerce') . '</a>',
-    ];
-
-    return array_values(array_merge($meta, $extra));
-}, 10, 2);
-
